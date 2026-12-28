@@ -37,3 +37,9 @@ build/
 
 ### Mac OS ###
 .DS_Store
+# Local demo credentials
+.env
+.env.*
+
+# IntelliJ IDEA local settings
+/.idea/
