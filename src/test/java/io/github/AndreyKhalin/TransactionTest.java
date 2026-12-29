@@ -10,6 +10,7 @@ import java.math.BigDecimal;
 import java.time.Instant;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class TransactionTest {
@@ -28,6 +29,15 @@ class TransactionTest {
         assertEquals(AMOUNT, transaction.getAmount());
         assertEquals(COUNTRY, transaction.getCountry());
         assertEquals(TIMESTAMP, transaction.getTimestamp());
+    }
+
+    @Test
+    void toStringOmitsCardId() {
+        Transaction transaction = new Transaction(ID, CARD_ID, AMOUNT, COUNTRY, TIMESTAMP);
+        String text = transaction.toString();
+
+        assertFalse(text.contains(CARD_ID));
+        assertFalse(text.contains("cardId"));
     }
 
     @Test

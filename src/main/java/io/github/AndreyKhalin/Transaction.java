@@ -58,7 +58,6 @@ public final class Transaction {
     public String toString() {
         return "Transaction{" +
                 "id='" + id + '\'' +
-                ", cardId='" + cardId + '\'' +
                 ", amount=" + amount +
                 ", country='" + country + '\'' +
                 ", timestamp=" + timestamp +

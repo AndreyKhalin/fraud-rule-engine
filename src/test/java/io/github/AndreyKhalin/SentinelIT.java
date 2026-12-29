@@ -1,5 +1,6 @@
 package io.github.AndreyKhalin;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.zonky.test.db.postgres.embedded.EmbeddedPostgres;
 import org.junit.jupiter.api.*;
@@ -19,6 +20,10 @@ import static org.junit.jupiter.api.Assertions.*;
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class SentinelIT {
     private static final String API = "/api/v1/transactions/";
+    private static final String DEMO_RESULT = """
+            {"transactionId":"tx-demo-001","riskScore":40,"decision":"REVIEW",
+             "triggeredRules":[{"code":"HIGH_AMOUNT","points":40,"reason":"Amount exceeds EUR limit"}]}
+            """;
     private final HttpClient client = HttpClient.newHttpClient();
     private final ObjectMapper json = new ObjectMapper();
     private EmbeddedPostgres pg;
@@ -133,10 +138,7 @@ class SentinelIT {
     void demoReplayAndRestart() throws Exception {
         String demo = body("tx-demo-001","card-demo-001",0).replace("10.00","10000.01");
         String saved = post(demo);
-        assertEquals(json.readTree("""
-            {"transactionId":"tx-demo-001","riskScore":40,"decision":"REVIEW",
-             "triggeredRules":[{"code":"HIGH_AMOUNT","points":40,"reason":"Amount exceeds EUR limit"}]}
-            """), json.readTree(saved));
+        assertEquals(json.readTree(DEMO_RESULT), json.readTree(saved));
         seed("card-demo-001",0,0,0,0,0);
         assertEquals(saved, post(demo));
         app.close();
@@ -196,7 +198,29 @@ class SentinelIT {
 
     @Test
     void documentation() throws Exception {
-        assertTrue(request("/v3/api-docs",null,200).contains("tx-demo-001"));
+        var paths = json.readTree(request("/v3/api-docs", null, 200)).required("paths");
+        var evaluate = paths.required(API + "evaluate").required("post");
+        var postResponses = evaluate.required("responses");
+        var getResponses = paths.required(API + "{id}/result").required("get").required("responses");
+        assertFalse(postResponses.has("404"));
+        assertFalse(getResponses.has("409"));
+
+        var demo = evaluate.required("requestBody").at("/content/application~1json/example");
+        assertEquals("tx-demo-001", demo.required("id").asText());
+        for (var responses : List.of(postResponses, getResponses)) {
+            assertEquals(json.readTree(DEMO_RESULT), responseExample(responses, "200"));
+            assertEquals(json.readTree("{\"error\":\"Storage unavailable\"}"), responseExample(responses, "503"));
+        }
+        post(body("docs", "docs-card", 0));
+        assertEquals(json.readTree(request(API + "evaluate", "{}", 400)), responseExample(postResponses, "400"));
+        assertEquals(json.readTree(request(API + "bad.id/result", null, 400)), responseExample(getResponses, "400"));
+        assertEquals(json.readTree(request(API + "missing/result", null, 404)), responseExample(getResponses, "404"));
+        assertEquals(json.readTree(request(API + "evaluate", body("docs", "docs-card", 1), 409)),
+                responseExample(postResponses, "409"));
         request("/swagger-ui/index.html",null,200);
+    }
+
+    private JsonNode responseExample(JsonNode responses, String status) {
+        return responses.required(status).required("content").required("application/json").required("example");
     }
 }
