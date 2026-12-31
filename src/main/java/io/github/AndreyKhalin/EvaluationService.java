@@ -1,7 +1,12 @@
 package io.github.AndreyKhalin;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.ObjectReader;
+import com.fasterxml.jackson.databind.cfg.CoercionAction;
+import com.fasterxml.jackson.databind.cfg.CoercionInputShape;
+import com.fasterxml.jackson.databind.type.LogicalType;
 import java.sql.Timestamp;
 import java.util.Optional;
 import org.springframework.context.ApplicationEventPublisher;
@@ -16,6 +21,7 @@ class EvaluationService {
 
     private final JdbcTemplate db;
     private final ObjectMapper json;
+    private final ObjectReader resultReader;
     private final Policy policy;
     private final Engine engine;
     private final ApplicationEventPublisher events;
@@ -25,9 +31,26 @@ class EvaluationService {
     EvaluationService(JdbcTemplate db, ObjectMapper json, Policy policy, Engine engine, ApplicationEventPublisher events) {
         this.db = db;
         this.json = json;
+        this.resultReader = storedResultReader(json);
         this.policy = policy;
         this.engine = engine;
         this.events = events;
+    }
+
+    private static ObjectReader storedResultReader(ObjectMapper json) {
+        // A missing or malformed score must never silently become zero.
+        var strict = json.copy();
+        strict.coercionConfigFor(LogicalType.Integer)
+                .setCoercion(CoercionInputShape.String, CoercionAction.Fail);
+        strict.coercionConfigFor(LogicalType.Textual)
+                .setCoercion(CoercionInputShape.Integer, CoercionAction.Fail)
+                .setCoercion(CoercionInputShape.Float, CoercionAction.Fail)
+                .setCoercion(CoercionInputShape.Boolean, CoercionAction.Fail);
+        return strict.readerFor(Result.class)
+                .with(DeserializationFeature.FAIL_ON_MISSING_CREATOR_PROPERTIES,
+                        DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES,
+                        DeserializationFeature.FAIL_ON_NUMBERS_FOR_ENUMS)
+                .without(DeserializationFeature.ACCEPT_FLOAT_AS_INT);
     }
 
     private record Saved(Transaction input, Result result) {
@@ -43,12 +66,20 @@ class EvaluationService {
         return db.query("SELECT * FROM attempts WHERE id = ?", (row, index) -> {
             var input = new Transaction(id, row.getString("card_id"), row.getBigDecimal("amount"),
                     row.getString("country"), row.getTimestamp("occurred_at").toInstant());
-            try {
-                return new Saved(input, json.readValue(row.getString("result"), Result.class));
-            } catch (JsonProcessingException e) {
-                throw new IllegalStateException("Unreadable saved result", e);
-            }
+            return new Saved(input, readResult(id, row.getString("result")));
         }, id).stream().findFirst();
+    }
+
+    private Result readResult(String id, String stored) {
+        try {
+            Result result = resultReader.readValue(stored);
+            if (result == null || !id.equals(result.transactionId())) {
+                throw new ResultMappingException("Missing result or mismatched transaction ID");
+            }
+            return result;
+        } catch (JsonProcessingException e) {
+            throw new ResultMappingException("Unreadable saved result", e);
+        }
     }
 
     Optional<Result> result(String id) {
@@ -84,7 +115,7 @@ class EvaluationService {
                     """, tx.getId(), tx.getCardId(), tx.getAmount(), tx.getCountry(),
                     Timestamp.from(time), json.writeValueAsString(result));
         } catch (JsonProcessingException e) {
-            throw new IllegalStateException("Cannot serialize result", e);
+            throw new ResultMappingException("Cannot serialize result", e);
         }
         events.publishEvent(new AttemptSaved(tx, previous + 1));
         return result;

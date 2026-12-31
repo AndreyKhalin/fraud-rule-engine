@@ -46,8 +46,10 @@ Only loopback port 8080 is published. PostgreSQL 17 stays on the project network
 
 ## Contract
 
+- Both endpoints produce JSON only. Send `Accept: application/json` or omit the header. With `Accept: text/plain` the server returns 406 before evaluating or saving a transaction. The 406 response may have no JSON body.
 - JSON object with exactly the five fields above, up to 4096 bytes. IDs are 1–64 ASCII letters, digits, hyphens or underscores. Country matches [A-Z]{2}, including fictional codes. EUR amounts are JSON numbers from 0.01 to 9999999999999999.99, exact cents only. UTC timestamps use YYYY-MM-DDTHH:mm:ss[.ffffff]Z, years 2000–2099, up to six fractional digits.
-- Invalid input 400, missing result 404, changed input for an existing ID 409, storage failure 503. All decisions including BLOCK return 200. Repeat IDs return the original decision even after policy changes. 10.0 and 10.00 compare equal.
+- Invalid input returns 400, a missing result 404 and changed input for an existing ID 409. All decisions including BLOCK return 200. Identical retries return the saved decision even after policy changes. 10.0 and 10.00 compare equal.
+- The service checks that stored results contain `transactionId`, `riskScore` (0–100), `decision` and `triggeredRules` and that the ID matches the row. The score must equal the recorded rule contributions capped at 100. Replay rejects decisions impossible under every valid pair of integer thresholds (1 ≤ review < block ≤ 100). It never applies the current thresholds. Internal failures, including invalid stored results and SQL `CHECK` violations, return 500 with `{"error":"Internal server error"}`. An unavailable database returns 503.
 - Educational defaults in [application.properties](src/main/resources/application.properties), overridable at startup, e.g. RULES_LIMIT=5000. HIGH_AMOUNT above 10000 adds 40, DEMO_COUNTRY in ZZ adds 40, VELOCITY above five attempts including this one adds 50. Cap 100. ALLOW below 40, REVIEW from 40, BLOCK from 80.
 - Only committed attempts on this card in (t−120s,t] plus the current one count. Late arrivals exclude future events and never revise earlier results. Simultaneous events are serialized in lock order. No currency conversion, history retention job, authentication or public exposure.
 
@@ -58,7 +60,9 @@ mvn test
 mvn verify
 ```
 
-Surefire runs unit tests. Failsafe runs SentinelIT (HTTP, restart, concurrency, rollback and outage), KafkaIT and RedisIT with isolated native PostgreSQL, JVM Kafka and native Redis. No Docker required. Inspect target/surefire-reports and target/failsafe-reports. CI verifies without deploying.
+Surefire runs unit tests. Failsafe runs SentinelIT (HTTP, restart, concurrency, rollback and outage), DatabaseIsolationIT, ResultMappingIT (serialization failures and rollback after INSERT), KafkaIT and RedisIT with isolated native PostgreSQL, JVM Kafka and native Redis. No Docker required. Inspect target/surefire-reports and target/failsafe-reports. CI verifies without deploying.
+
+The temporary demo and integration tests use `DemoDatabase.application(pg)` from test sources. JDBC and Flyway share one pool bound to the temporary database via `@FlywayDataSource`. DatabaseIsolationIT checks that overriding the JDBC, Flyway or Hikari URL leaves a second database untouched. The packaged application and Compose use normal Spring Boot configuration.
 
 ## Optional profiles
 

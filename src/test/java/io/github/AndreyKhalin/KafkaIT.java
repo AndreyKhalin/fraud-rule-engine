@@ -7,7 +7,6 @@ import java.util.concurrent.TimeUnit;
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.common.TopicPartition;
 import org.junit.jupiter.api.Test;
-import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.web.servlet.context.ServletWebServerApplicationContext;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.kafka.core.KafkaTemplate;
@@ -22,11 +21,9 @@ class KafkaIT {
         broker.brokerListProperty("test.sentinel.brokers");
         try (var pg = DemoDatabase.start()) {
             broker.afterPropertiesSet();
-            try (var app = (ServletWebServerApplicationContext) new SpringApplicationBuilder(Main.class).run(
+            try (var app = (ServletWebServerApplicationContext) DemoDatabase.application(pg).run(
                     "--server.port=0", "--server.address=127.0.0.1", "--spring.profiles.active=kafka",
-                    "--spring.kafka.bootstrap-servers=" + broker.getBrokersAsString(),
-                    "--spring.datasource.url=" + pg.getJdbcUrl("postgres","postgres"),
-                    "--spring.datasource.username=postgres", "--spring.datasource.password=");
+                    "--spring.kafka.bootstrap-servers=" + broker.getBrokersAsString());
                  var admin = Admin.create(Map.of("bootstrap.servers", broker.getBrokersAsString()))) {
                 String event = """
                         {"id":"k1","cardId":"demo","amount":2,"country":"ZZ","timestamp":"2026-12-28T12:00:00Z"}

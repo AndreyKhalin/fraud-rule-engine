@@ -6,7 +6,6 @@ import java.nio.file.Path;
 import java.time.Instant;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.springframework.boot.builder.SpringApplicationBuilder;
 import redis.embedded.RedisServer;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -25,11 +24,9 @@ class RedisIT {
         var redis = RedisServer.newRedisServer().port(port).bind("127.0.0.1")
                 .setting("dir " + dir).setting("save \"\"").build();
         try (var pg = DemoDatabase.start();
-             var app = new SpringApplicationBuilder(Main.class).run(
+             var app = DemoDatabase.application(pg).run(
                      "--spring.main.web-application-type=none","--spring.profiles.active=redis",
-                     "--redis.port=" + port, "--redis.host=127.0.0.1",
-                     "--spring.datasource.url=" + pg.getJdbcUrl("postgres","postgres"),
-                     "--spring.datasource.username=postgres", "--spring.datasource.password=")) {
+                     "--redis.port=" + port, "--redis.host=127.0.0.1")) {
             var service = app.getBean(EvaluationService.class);
             var shadow = app.getBean(RedisWindow.class);
             redis.start();

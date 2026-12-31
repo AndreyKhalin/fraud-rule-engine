@@ -2,14 +2,15 @@ package io.github.AndreyKhalin;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.zonky.test.db.postgres.embedded.EmbeddedPostgres;
 import org.junit.jupiter.api.*;
-import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.web.servlet.context.ServletWebServerApplicationContext;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 import java.net.URI;
 import java.net.http.*;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.List;
 import java.util.Set;
@@ -20,6 +21,8 @@ import static org.junit.jupiter.api.Assertions.*;
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class SentinelIT {
     private static final String API = "/api/v1/transactions/";
+    private static final String INTERNAL_ERROR = "{\"error\":\"Internal server error\"}";
+    private static final String UNAVAILABLE = "{\"error\":\"Storage unavailable\"}";
     private static final String DEMO_RESULT = """
             {"transactionId":"tx-demo-001","riskScore":40,"decision":"REVIEW",
              "triggeredRules":[{"code":"HIGH_AMOUNT","points":40,"reason":"Amount exceeds EUR limit"}]}
@@ -38,10 +41,8 @@ class SentinelIT {
     }
 
     private void boot() {
-        app = (ServletWebServerApplicationContext) new SpringApplicationBuilder(Main.class).run(
+        app = (ServletWebServerApplicationContext) DemoDatabase.application(pg).run(
                 "--server.port=0", "--server.address=127.0.0.1",
-                "--spring.datasource.url=" + pg.getJdbcUrl("postgres", "postgres"),
-                "--spring.datasource.username=postgres", "--spring.datasource.password=",
                 "--spring.profiles.active=integration");
         base = "http://127.0.0.1:" + app.getWebServer().getPort();
         db = app.getBean(JdbcTemplate.class);
@@ -60,7 +61,12 @@ class SentinelIT {
     }
 
     private String request(String path, String payload, int status) throws Exception {
+        return request(path, payload, status, null);
+    }
+
+    private String request(String path, String payload, int status, String accept) throws Exception {
         var builder = HttpRequest.newBuilder(URI.create(base + path));
+        if (accept != null) builder.header("Accept", accept);
         if (payload != null) builder.header("Content-Type","application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(payload));
         var response = client.send(builder.build(), HttpResponse.BodyHandlers.ofString());
@@ -176,15 +182,94 @@ class SentinelIT {
     }
 
     @Test
+    void unsupportedAcceptDoesNotPersistOrAffectVelocity() throws Exception {
+        for (int i = 0; i < 5; i++) {
+            request(API + "evaluate", body("rejected-" + i, "format", 0), 406, "text/plain");
+        }
+        assertEquals(0, count("format"));
+        request(API + "rejected-0/result", null, 404);
+        var accepted = json.readTree(request(API + "evaluate", body("accepted", "format", 0),
+                200, "application/json"));
+        assertEquals("ALLOW", accepted.required("decision").asText());
+        assertEquals(0, accepted.required("riskScore").asInt());
+        assertTrue(accepted.required("triggeredRules").isEmpty());
+        assertEquals(1, count("format"));
+        request(API + "accepted/result", null, 406, "text/plain");
+    }
+
+    @Test
+    void corruptedResultReturns500OnReadAndReplay() throws Exception {
+        String payload = body("corrupt", "corrupt-card", 0);
+        var saved = json.readValue(post(payload), ObjectNode.class);
+        var service = app.getBean(EvaluationService.class);
+        var withRule = saved.deepCopy().put("riskScore", 40);
+        var rule = json.createObjectNode().put("code", "HISTORICAL").put("points", 40).put("reason", "Demo");
+        var damaged = List.<JsonNode>of(
+                json.nullNode(), json.createArrayNode(), json.readTree("{\"triggeredRules\":[]}"),
+                saved.deepCopy().put("transactionId", "another-id"),
+                saved.deepCopy().put("transactionId", " "),
+                saved.deepCopy().without("riskScore"),
+                saved.deepCopy().putNull("riskScore"),
+                saved.deepCopy().put("riskScore", -1),
+                saved.deepCopy().put("riskScore", 101),
+                saved.deepCopy().put("riskScore", 0.5),
+                saved.deepCopy().put("riskScore", "0"),
+                saved.deepCopy().put("riskScore", 40),
+                saved.deepCopy().put("decision", "REVIEW"), // score 0
+                saved.deepCopy().put("decision", "BLOCK"),  // score 0
+                singleRuleResult(saved, rule, 1, "BLOCK"),
+                singleRuleResult(saved, rule, 99, "ALLOW"),
+                singleRuleResult(saved, rule, 100, "ALLOW"),
+                singleRuleResult(saved, rule, 100, "REVIEW"),
+                saved.deepCopy().putNull("decision"),
+                saved.deepCopy().put("decision", 0),
+                saved.deepCopy().putNull("triggeredRules"),
+                saved.deepCopy().set("triggeredRules", json.createArrayNode().addNull()),
+                withRule.deepCopy().set("triggeredRules", json.createArrayNode().add(rule.deepCopy().put("code", 1))),
+                withRule.deepCopy().set("triggeredRules", json.createArrayNode().add(rule.deepCopy().put("reason", ""))));
+        for (var entry : damaged) {
+            String invalid = entry.toString();
+            assertEquals(1, db.update("UPDATE attempts SET result = ?::jsonb WHERE id = ?", invalid, "corrupt"));
+            assertThrows(ResultMappingException.class, () -> service.result("corrupt"), invalid);
+            assertEquals(INTERNAL_ERROR, request(API + "corrupt/result", null, 500));
+            assertEquals(INTERNAL_ERROR, request(API + "evaluate", payload, 500));
+        }
+        assertEquals(1, count("corrupt-card"));
+    }
+
+    private static ObjectNode singleRuleResult(ObjectNode saved, ObjectNode rule, int points, String decision) {
+        var entry = saved.deepCopy().put("riskScore", points).put("decision", decision);
+        entry.putArray("triggeredRules").add(rule.deepCopy().put("points", points));
+        return entry;
+    }
+
+    @Test
+    void changedPolicyDoesNotReclassifyStoredDecision() throws Exception {
+        String payload = body("policy", "policy-card", 0).replace("10.00", "10000.01");
+        var original = json.readValue(post(payload), Result.class);
+        assertEquals(Result.Decision.REVIEW, original.decision());
+        try (var changed = DemoDatabase.application(pg).run("--spring.main.web-application-type=none",
+                "--spring.profiles.active=integration", "--rules.review=60")) {
+            var service = changed.getBean(EvaluationService.class);
+            var tx = Input.parse(payload.getBytes(StandardCharsets.UTF_8));
+            assertEquals(Result.Decision.ALLOW, changed.getBean(Engine.class).evaluate(tx, 0).decision());
+            assertEquals(original, service.result(tx.getId()).orElseThrow());
+            assertEquals(original, service.evaluate(tx));
+            assertEquals(1, count("policy-card"));
+        }
+    }
+
+    @Test
     void databaseFailure() throws Exception {
         db.execute("alter table attempts add constraint fail_test check (id <> 'fail')");
         try {
-            request(API+"evaluate",body("fail","rollback",0),503);
-            assertEquals(0,count("rollback"));
+            assertEquals(INTERNAL_ERROR, request(API + "evaluate", body("fail", "rollback", 0), 500));
+            assertEquals(0, count("rollback"));
         } finally {
             db.execute("alter table attempts drop constraint fail_test");
         }
-        post(body("fail","rollback",0));
+        post(body("fail", "rollback", 0));
+        assertEquals(1, count("rollback"));
     }
 
     @Test
@@ -192,8 +277,8 @@ class SentinelIT {
     void databaseOffline() throws Exception {
         pg.close();
         pg = null;
-        request(API+"evaluate",body("offline","offline",0),503);
-        request(API+"offline/result",null,503);
+        assertEquals(UNAVAILABLE, request(API + "evaluate", body("offline", "offline", 0), 503));
+        assertEquals(UNAVAILABLE, request(API + "offline/result", null, 503));
     }
 
     @Test
@@ -209,7 +294,9 @@ class SentinelIT {
         assertEquals("tx-demo-001", demo.required("id").asText());
         for (var responses : List.of(postResponses, getResponses)) {
             assertEquals(json.readTree(DEMO_RESULT), responseExample(responses, "200"));
-            assertEquals(json.readTree("{\"error\":\"Storage unavailable\"}"), responseExample(responses, "503"));
+            assertTrue(responses.required("406").required("description").asText().contains("application/json"));
+            assertEquals(json.readTree(INTERNAL_ERROR), responseExample(responses, "500"));
+            assertEquals(json.readTree(UNAVAILABLE), responseExample(responses, "503"));
         }
         post(body("docs", "docs-card", 0));
         assertEquals(json.readTree(request(API + "evaluate", "{}", 400)), responseExample(postResponses, "400"));

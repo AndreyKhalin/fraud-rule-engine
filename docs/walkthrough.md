@@ -1,10 +1,10 @@
 # Один запрос от HTTP до PostgreSQL
 
-Запусти `sh scripts/demo.sh`. В IntelliJ можно вместо скрипта запустить `LocalDemo.main` из тестовых исходников в режиме Debug. Он запускает PostgreSQL во временном каталоге и передаёт адрес в Spring. Для отладки оставь процесс открытым. Удобно отправлять запросы через Swagger UI из [README](../README.md).
+Запусти `sh scripts/demo.sh`. В IntelliJ можно вместо скрипта запустить `LocalDemo.main` из тестовых исходников в режиме Debug. Он запускает временный PostgreSQL. В `DemoDatabase.application(pg)` Spring получает один пул соединений для приложения и миграций Flyway. Для отладки оставь процесс открытым. Удобно отправлять запросы через Swagger UI из [README](../README.md).
 
 ## Первая попытка
 
-Отправь POST на `/api/v1/transactions/evaluate` с Content-Type application/json.
+Отправь POST на `/api/v1/transactions/evaluate` с `Content-Type: application/json`. Оба метода API отвечают в JSON. Можно указать `Accept: application/json` или опустить этот заголовок. С `Accept: text/plain` запрос получит 406 ещё до оценки. При 406 тело может быть пустым.
 
 ```json
 {
@@ -28,7 +28,7 @@
 {"transactionId":"tx-demo-001","riskScore":40,"decision":"REVIEW","triggeredRules":[{"code":"HIGH_AMOUNT","points":40,"reason":"Amount exceeds EUR limit"}]}
 ```
 
-Для просмотра строки в Compose запусти
+Если ты с самого начала выполняешь пример в Compose, посмотри запись следующей командой. У `LocalDemo` отдельная временная база.
 
 ```sh
 docker compose exec db psql -U sentinel -d sentinel -c "SELECT id, amount, occurred_at AT TIME ZONE 'UTC', result FROM attempts WHERE id='tx-demo-001'"
@@ -37,6 +37,8 @@ docker compose exec db psql -U sentinel -d sentinel -c "SELECT id, amount, occur
 ## Повтор
 
 Отправь тот же POST. Теперь `find` возвращает Saved. В `Saved.matches` совпадают карта, сумма, страна и время. Ветка saved.isPresent() возвращает сохранённый Result. Запрос истории, вызов Engine, INSERT и событие пропускаются. Ответ снова HTTP 200 с тем же JSON. Измени сумму на 10000.02 при том же id и получишь 409. GET `/api/v1/transactions/tx-demo-001/result` по-прежнему вернёт исходные 40 баллов. Тест `SentinelIT.demoReplayAndRestart` дополнительно меняет историю и заново запускает контекст приложения с той же базой.
+
+При чтении проверяются обязательные поля результата. Здесь `transactionId` совпадает с ключом `tx-demo-001`, а `riskScore` равен 40 и попадает в диапазон 0–100. Сервис сохраняет прежнее решение, даже если порог REVIEW изменился. При повреждении результата клиент получит 500 и `{"error":"Internal server error"}`, при недоступности БД — 503.
 
 ## Пять точек останова
 

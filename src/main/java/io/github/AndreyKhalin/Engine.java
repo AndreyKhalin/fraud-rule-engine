@@ -17,7 +17,7 @@ record Engine(List<FraudRule> rules, int review, int block) {
         for (var rule : rules) {
             rule.evaluate(tx, previousAttempts).ifPresent(hits::add);
         }
-        int score = Math.min(100, hits.stream().mapToInt(RuleResult::points).sum());
+        int score = Result.scoreFor(hits);
         var decision = score >= block ? BLOCK : score >= review ? REVIEW : ALLOW;
         return new Result(tx.getId(), score, decision, hits);
     }
