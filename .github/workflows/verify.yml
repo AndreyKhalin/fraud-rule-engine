@@ -14,4 +14,43 @@ jobs:
           java-version: '25'
           cache: maven
       - run: mvn -B -ntp verify
-      - run: DB_PASSWORD="$(openssl rand -hex 24)" docker compose -f compose.yaml -f compose.extras.yaml config --quiet
+      - name: Smoke test the Docker image with both Compose configurations
+        shell: bash
+        run: |
+          DB_PASSWORD=$(openssl rand -hex 24)
+          export DB_PASSWORD
+          base=http://127.0.0.1:8080
+          api=$base/api/v1/transactions
+
+          extras() {
+            docker compose -f compose.yaml -f compose.extras.yaml "$@"
+          }
+          wait_for_get() {
+            curl -fs --max-time 5 --retry 30 --retry-all-errors --retry-delay 2 \
+              --retry-max-time 90 "$1" || { echo "Timed out waiting for $1" >&2; return 1; }
+          }
+
+          docker compose -f compose.yaml config --quiet
+          extras config --quiet
+          trap 'extras down' EXIT
+          docker compose -f compose.yaml up -d --build
+          wait_for_get "$base/v3/api-docs" > /dev/null
+          curl -fsS --max-time 10 "$api/evaluate" -H 'Content-Type: application/json' \
+            -d '{"id":"ci-1","cardId":"demo-ci","amount":10000.01,"country":"BG","timestamp":"2026-12-28T12:00:00Z"}' |
+            jq -e '.transactionId == "ci-1" and .decision == "REVIEW" and .riskScore == 40'
+
+          # Reuse the image and database when enabling Kafka and Redis.
+          extras up -d --no-build
+          wait_for_get "$api/ci-1/result" | jq -e '.decision == "REVIEW" and .riskScore == 40'
+          sh scripts/generate.sh | extras exec -T kafka /opt/kafka/bin/kafka-console-producer.sh \
+            --bootstrap-server kafka:9092 --topic transactions.incoming
+          wait_for_get "$api/gen-6/result" |
+            jq -e '.decision == "REVIEW" and .riskScore == 50 and .triggeredRules[0].code == "VELOCITY"'
+
+          # The Redis update runs after the PostgreSQL commit.
+          for _ in {1..10}; do
+            count=$(extras exec -T redis redis-cli --raw ZCARD sentinel:demo-generator)
+            if [[ "$count" == 6 ]]; then break; fi
+            sleep 1
+          done
+          [[ "$count" == 6 ]] || { echo "Expected 6 Redis entries, found $count" >&2; exit 1; }
