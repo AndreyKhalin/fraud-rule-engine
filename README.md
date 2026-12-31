@@ -75,6 +75,26 @@ sh scripts/generate.sh | docker compose -f compose.yaml -f compose.extras.yaml e
 curl -i http://127.0.0.1:8080/api/v1/transactions/gen-6/result
 ```
 
-Allow time for consumption. Expect REVIEW, 50 on a fresh database. Re-running the generator replays the same six IDs. Valid records commit offsets after database commit. Invalid/conflicting events are discarded with a generic warning. Storage errors retry and may stall a partition. No dead letter queue. Redis compares a post-commit sorted set against PostgreSQL. Loss, expiry, out-of-order delivery and downtime can cause mismatches. No automatic backfill. Neither service is required for basic scoring. Both profiles have isolated integration tests. Compose and hosted CI still require environment verification.
+Allow time for consumption. Expect REVIEW, 50 on a fresh database. Re-running the generator replays the same six IDs.
+
+### Kafka recovery
+
+The `sentinel` group reads `transactions.incoming`. A successful evaluation commits in PostgreSQL before the consumer advances its offset. The transaction ID makes redelivery safe.
+
+- Invalid inputs and conflicting IDs are rejected with a warning and no retry.
+- A storage connection failure or a transient data access error gets five retries after 1, 2, 4, 8 and 15 seconds. A corrupt saved decision or another ordinary processing failure gets two retries, one second apart.
+- After exhaustion the consumer waits for Kafka to confirm a copy in `transactions.incoming.DLT` before advancing. A failed DLT write keeps the source record pending. The DLT stores the original synthetic bytes under a `topic:partition:offset` key, without the original key, headers or stack trace.
+
+To inspect the latest DLT offset without printing events, run this from the Compose project directory.
+
+```sh
+docker compose -f compose.yaml -f compose.extras.yaml exec -T kafka /opt/kafka/bin/kafka-get-offsets.sh --bootstrap-server kafka:9092 --topic transactions.incoming.DLT
+```
+
+This demo uses one broker. A prolonged DB outage can move valid events to the DLT. Review them manually after recovery. Replaying a late event will not revise later scores. DLT copies can repeat after a crash or a lost acknowledgement. See [KafkaIT](src/test/java/io/github/AndreyKhalin/KafkaIT.java) for failure and recovery tests.
+
+### Redis comparison
+
+Redis compares a post-commit sorted set against PostgreSQL. Loss, expiry, out-of-order delivery and downtime can cause mismatches. No automatic backfill. Neither service is required for basic scoring. Both profiles have isolated integration tests. Compose and hosted CI still require environment verification.
 
 See [walkthrough](docs/walkthrough.md) and [design decisions](docs/decisions.md) in Russian.
